@@ -28,13 +28,14 @@ const FALSE_VALUES = ['0', 'false', 'no', 'off'];
 /**
  * Reads a boolean flag from the environment.
  * Accepts 1/0, true/false, yes/no, on/off (case-insensitive).
- * Unset or empty -> `defaultValue`; any other value -> `defaultValue` with a warning.
+ * An end-of-line comment is ignored: dotenv 8 keeps `FLAG=0   # comment` as "0   # comment".
+ * Unset or empty -> `defaultValue`; any other value -> `invalidValue` (default: `defaultValue`) with a warning.
  */
-export function envFlag(name: string, defaultValue: boolean): boolean {
-  const raw = process.env[name]?.trim().toLowerCase();
+export function envFlag(name: string, defaultValue: boolean, invalidValue = defaultValue): boolean {
+  const raw = process.env[name]?.replace(/#.*$/, '').trim().toLowerCase();
   if (!raw) return defaultValue;
   if (TRUE_VALUES.includes(raw)) return true;
   if (FALSE_VALUES.includes(raw)) return false;
-  console.warn(`${name}="${process.env[name]}" is not a valid boolean, using default (${defaultValue ? 1 : 0})`);
-  return defaultValue;
+  console.warn(`${name}="${process.env[name]}" is not a valid boolean, using ${invalidValue ? 1 : 0}`);
+  return invalidValue;
 }

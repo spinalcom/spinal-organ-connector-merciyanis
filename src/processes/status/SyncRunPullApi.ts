@@ -42,8 +42,12 @@ import { spinalServiceTicket, getTicketInfo, updateTicketAttributes } from 'spin
 import { ITicket } from '../../interfaces/api/ITicket';
 import { TicketWebhookPayload } from '../../interfaces/api/IWebhook';
 import { envFlag } from '../../utils/envFlag';
+import { Counts } from '../../utils/counts';
 
 const COMPTAGE_PASSAGE_TITLE = 'Comptage de passage';
+
+/** MerciYanis statuses, in workflow order (for the logs). */
+const MY_STATUSES = ['NEW', 'PENDING', 'IN_PROGRESS', 'COMPLETED'];
 
 /**
  * MerciYanis ticket titles that get gmaoId = -1 on node.info when imported,
@@ -95,7 +99,8 @@ export class SyncRunPullApi {
 
   // DEBUG_MODE=1 turns the connector into a dry-run: every write (Spinal graph + MerciYanis API)
   // is replaced by a clear `[DEBUG_MODE]` log of what would happen. Nothing is actually modified.
-  private debugMode = process.env.DEBUG_MODE === '1';
+  // An unrecognised value (e.g. "oui") also means dry-run: when in doubt, write nothing.
+  private debugMode = envFlag('DEBUG_MODE', false, true);
 
   // IGNORE_COMPTAGE_PASSAGE (default 1): "Comptage de passage" tickets from MerciYanis are neither
   // imported into the hub nor updated. 0 = they are handled like the other propreté tickets.
@@ -110,11 +115,14 @@ export class SyncRunPullApi {
   // handles the ticket (Mission, SPIE, Challancin...). 0 = MerciYanis statuses are never changed.
   private updateInMerciYanis = envFlag('UPDATE_TICKETS_IN_MERCIYANIS', true);
 
+  // IMPORT_COMPLETED_TICKETS (default 1): MerciYanis tickets missing from the hub are imported whatever
+  // their status. 0 = the ones already COMPLETED in MerciYanis are not imported (no new ticket in Clôturée).
+  private importCompleted = envFlag('IMPORT_COMPLETED_TICKETS', true);
 
-
-
-
-
+  /** Per-title counts of the previous fetch, to log them only when they change. */
+  private lastFetchCounts?: string;
+  /** Tickets syncPush could not send at the previous run, to log them only when they change. */
+  private lastPushProblems = '|';
 
   constructor(graph: SpinalGraph<any>, config: OrganConfigModel) {
     this.graph = graph;
@@ -357,8 +365,13 @@ export class SyncRunPullApi {
     const ticketMerciYanis: ITicket = evt.payload.data as ITicket; // full ticket on creation
 
     try {
+      const label = `MY #${ticketMerciYanis._number} "${ticketMerciYanis.title?.trim()}" (${ticketMerciYanis.status})`;
       if (this.isIgnoredTitle(ticketMerciYanis.title)) {
-        console.log(`Ignoring CREATE_TICKET for ${COMPTAGE_PASSAGE_TITLE} (IGNORE_COMPTAGE_PASSAGE=1)`);
+        console.log(`CREATE_TICKET ${label}: ignored (IGNORE_COMPTAGE_PASSAGE=1)`);
+        return;
+      }
+      if (!this.importCompleted && ticketMerciYanis.status === 'COMPLETED') {
+        console.log(`CREATE_TICKET ${label}: already completed, not imported (IMPORT_COMPLETED_TICKETS=0)`);
         return;
       }
 
@@ -385,28 +398,28 @@ export class SyncRunPullApi {
 
       const parent_location = this.MYLocations.find(loc => loc._id === location_child.parent);
 
-      console.log('Handling CREATE_TICKET from bus:', ticketMerciYanis.title);
-
       const ticketInfo = {
         name: this.mappingTicketNames.get(ticketMerciYanis.title.trim())?.ticketName || ticketMerciYanis.title.trim(),
         description: ticketMerciYanis.description || '',
         MYId: ticketMerciYanis._id,
         MYNumber: ticketMerciYanis._number,
         date: moment(ticketMerciYanis._createdAt).format('YYYY-MM-DD HH:mm:ss'),
-        location: parent_location.name,
+        location: parent_location?.name,
         declarer_id: 'MerciYanis'
       };
 
       // gmaoId stays on node.info (the one field not in attributes); we write it after creation.
       const needsGmaoId = TITLES_BLOCKED_FOR_MISSION.includes(ticketMerciYanis.title.trim());
 
-      const roomNode = this.getRoomNodeFromLocationName(ticketInfo.location);
+      const roomNode = ticketInfo.location ? this.getRoomNodeFromLocationName(ticketInfo.location) : null;
       if (!roomNode) {
+        console.warn(`CREATE_TICKET ${label}: no hub room for MerciYanis location "${ticketInfo.location ?? '-'}", not imported`);
         return;
       }
 
+      const processName = this.getProcessNodeFromTicketName(ticketMerciYanis.title.trim()).getName().get();
       if (this.debugMode) {
-        console.log(`[DEBUG_MODE] onCreateTicket: Would create Spinal ticket "${ticketInfo.name}" in process "${this.getProcessNodeFromTicketName(ticketMerciYanis.title.trim()).getName().get()}" at room "${roomNode.getName().get()}"${needsGmaoId ? ' (+ gmaoId=-1 on node.info)' : ''}`, ticketInfo);
+        console.log(`[DEBUG_MODE] CREATE_TICKET ${label}: would import "${ticketInfo.name}" into "${processName}" at room "${roomNode.getName().get()}"${needsGmaoId ? ' (+ gmaoId=-1)' : ''}`);
         return;
       }
 
@@ -419,7 +432,7 @@ export class SyncRunPullApi {
       if (needsGmaoId && typeof ticketNodeId === 'string') {
         this.setGmaoIdOnNodeInfo(ticketNodeId, -1);
       }
-      console.log('Ticket created:', ticketNodeId);
+      console.log(`CREATE_TICKET ${label}: imported as "${ticketInfo.name}" into "${processName}" at room "${roomNode.getName().get()}"`);
     } catch (e) {
       console.error('CREATE_TICKET handler failed:', e);
       // optional: remove from seenDeliveries to allow retry logic
@@ -462,7 +475,9 @@ export class SyncRunPullApi {
         }
       }
       if (!matchingNode || !matchingInfo) {
-        throw new Error(`Ticket with MYId ${payload._ticket} not found.`);
+        // Not an error: tickets that were never imported (history, ignored title, IMPORT_COMPLETED_TICKETS=0...).
+        console.log(`UPDATE_TICKET ${payload._ticket}: no hub ticket with this MYId, ignored.`);
+        return;
       }
       if (this.ignoreComptagePassage && matchingNode.getName().get().includes(COMPTAGE_PASSAGE_TITLE)) {
         return;
@@ -525,11 +540,36 @@ export class SyncRunPullApi {
     return this.ignoreComptagePassage && title.trim() === COMPTAGE_PASSAGE_TITLE;
   }
 
-  /** Fetches every MerciYanis ticket, minus the ignored ones. */
+  /**
+   * Fetches every MerciYanis ticket, minus the ignored ones.
+   * Logs the count per title and status, in full only when it changed since the previous fetch.
+   */
   private async fetchMerciYanisTickets(): Promise<ITicket[]> {
     const tickets = await this.apiClient.getAllTickets();
     const kept = tickets.filter((ticket) => !this.isIgnoredTitle(ticket.title));
-    console.log(`API tickets fetched: ${kept.length}${kept.length !== tickets.length ? ` (${tickets.length - kept.length} ${COMPTAGE_PASSAGE_TITLE} ignored)` : ''}`);
+
+    const byTitle = new Map<string, Counts>();
+    for (const ticket of tickets) {
+      const title = ticket.title?.trim() || '(no title)';
+      if (!byTitle.has(title)) byTitle.set(title, new Counts());
+      byTitle.get(title)!.add(ticket.status);
+    }
+    const lines = [...byTitle]
+      .sort(([a, ca], [b, cb]) => cb.total - ca.total || a.localeCompare(b))
+      .map(([title, counts]) => `  - ${title}: ${counts.total} (${counts.format(MY_STATUSES)})${this.isIgnoredTitle(title) ? ', ignored (IGNORE_COMPTAGE_PASSAGE=1)' : ''}`);
+    const all = new Counts();
+    for (const ticket of kept) all.add(ticket.status);
+
+    const ignored = tickets.length - kept.length;
+    const head = `MerciYanis: ${tickets.length} ticket(s) fetched${ignored ? `, ${ignored} ignored` : ''}`;
+    const counts = lines.join('\n');
+    if (counts === this.lastFetchCounts) {
+      console.log(`${head}, same counts as the previous fetch`);
+    } else {
+      console.log(`${head}, ${kept.length} kept (${all.format(MY_STATUSES)}). Per title:`);
+      for (const line of lines) console.log(line);
+      this.lastFetchCounts = counts;
+    }
     return kept;
   }
 
@@ -549,9 +589,10 @@ export class SyncRunPullApi {
    * This function updates MerciYanis when the ticket in hub is more up-to-date than in MY.
    * Requirement 1 : We have to be sure that the clientTicket recieved by this function is the most up-to-date
    * MY status for this ticket
+   * @returns true if the MerciYanis status was updated (or would be, in DEBUG_MODE)
    */
-  private async updateMerciYanisTicketToCorrectStep(clientTicket: ITicket, matchingNode: SpinalNode<any>) {
-    if (!this.updateInMerciYanis) return;
+  private async updateMerciYanisTicketToCorrectStep(clientTicket: ITicket, matchingNode: SpinalNode<any>): Promise<boolean> {
+    if (!this.updateInMerciYanis) return false;
     const ticketInfo = await getTicketInfo(matchingNode, ['stepId']);
     const stepId = ticketInfo.stepId;
 
@@ -562,7 +603,7 @@ export class SyncRunPullApi {
     if (!currentStep) {
       // Warn instead of throwing: a throw here aborted the whole fetch pass for every other ticket.
       console.warn(`[updateMerciYanisTicketToCorrectStep] Current step node not found for ticket with MYId ${clientTicket._id}, skipped.`);
-      return;
+      return false;
     }
 
     // Check if client status is inferior to current step
@@ -570,38 +611,36 @@ export class SyncRunPullApi {
     const currentClientStepIndex = this.allClientStepNames.lastIndexOf(clientTicket.status);
     if (currentClientStepIndex === -1) {
       console.error(`Unknown client ticket status: ${clientTicket.status} for ticket ID: ${clientTicket._id}`);
-      return;
+      return false;
     }
 
-    if (currentClientStepIndex < currentStepIndex) {
-      console.log(`Ticket (ID: ${clientTicket._id} | ${clientTicket._number}) 
-        GMAO_ID : ${matchingNode.info.gmaoId?.get()}
-        SERVER_ID : ${matchingNode._server_id} 
-        status in MerciYanis is behind the current step in Spinal 
-        (${clientTicket.status} < ${currentStep.name.get()}). 
-        Sending update to step ${this.mappingSteps.get(currentStep.name.get())}`);
-      const targetStatus = this.mappingSteps.get(currentStep.name.get());
-      if (this.debugMode) {
-        console.log(`[DEBUG_MODE] updateMerciYanisTicketToCorrectStep: Would update MerciYanis ticket ${clientTicket._id} status to "${targetStatus}"`);
-      } else {
-        // Awaited and caught: an unhandled rejection here used to crash the process.
-        try {
-          await this.apiClient.updateTicket(clientTicket._id, { status: targetStatus });
-        } catch (e) {
-          console.error(`[updateMerciYanisTicketToCorrectStep] Failed to update MerciYanis ticket ${clientTicket._id} to status ${targetStatus}:`, e);
-        }
-      }
-    }
+    if (currentClientStepIndex >= currentStepIndex) return false;
 
-    return;
+    const targetStatus = this.mappingSteps.get(currentStep.name.get());
+    const label = `MY #${clientTicket._number} (${clientTicket._id}), hub ticket ${matchingNode._server_id ?? '?'}` +
+      `${matchingNode.info.gmaoId?.get() !== undefined ? ` gmaoId ${matchingNode.info.gmaoId.get()}` : ''}`;
+    if (this.debugMode) {
+      console.log(`[DEBUG_MODE] ${label}: would update the MerciYanis status ${clientTicket.status} -> ${targetStatus} (hub step "${currentStep.name.get()}")`);
+      return true;
+    }
+    // Awaited and caught: an unhandled rejection here used to crash the process.
+    try {
+      await this.apiClient.updateTicket(clientTicket._id, { status: targetStatus });
+      console.log(`${label}: MerciYanis status ${clientTicket.status} -> ${targetStatus} (hub step "${currentStep.name.get()}")`);
+      return true;
+    } catch (e) {
+      console.error(`[updateMerciYanisTicketToCorrectStep] Failed to update MerciYanis ticket ${clientTicket._id} to status ${targetStatus}:`, e);
+      return false;
+    }
   }
 
   /**
    * Syncs a Spinal ticket's step to match MerciYanis, used when MerciYanis is the source of truth
    * (propreté tickets). Acts as a catch-up for UPDATE_TICKET webhooks missed while the program was down.
    * Only moves the ticket FORWARD: if MerciYanis appears behind Spinal's current step, Spinal is left untouched.
+   * @returns true if the hub ticket was moved (or would be, in DEBUG_MODE)
    */
-  private async updateSpinalTicketToCorrectStep(clientTicket: ITicket, matchingNode: SpinalNode<any>) {
+  private async updateSpinalTicketToCorrectStep(clientTicket: ITicket, matchingNode: SpinalNode<any>): Promise<boolean> {
     SpinalGraphService._addNode(matchingNode); // without this the spinalServiceTicket.moveTicket will not do anything ( matchingNode undefined )
     const info = await getTicketInfo(matchingNode, ['stepId']);
     const stepId = info.stepId;
@@ -610,30 +649,31 @@ export class SyncRunPullApi {
     const currentStep = steps.find((step) => step.id.get() === stepId);
     if (!currentStep) {
       console.warn(`[updateSpinalTicketToCorrectStep] Current step node not found for ticket with MYId ${clientTicket._id}.`);
-      return;
+      return false;
     }
 
     const targetStepName = this.getSpinalStepFromClientStep(clientTicket.status);
     if (!targetStepName) {
       console.error(`[updateSpinalTicketToCorrectStep] Unknown client ticket status: ${clientTicket.status} for ticket ID: ${clientTicket._id}`);
-      return;
+      return false;
     }
     const targetStep = steps.find((step) => step.name.get() === targetStepName);
     if (!targetStep) {
       console.warn(`[updateSpinalTicketToCorrectStep] Target step "${targetStepName}" not found for ticket with MYId ${clientTicket._id}.`);
-      return;
+      return false;
     }
 
     // Only move forward: skip if the MerciYanis status maps to the same or an earlier step than the current one.
     const currentStepIndex = this.allStepNames.indexOf(currentStep.name.get());
     const targetStepIndex = this.allStepNames.indexOf(targetStepName);
     if (targetStepIndex <= currentStepIndex) {
-      return;
+      return false;
     }
 
+    const label = `MY #${clientTicket._number} (${clientTicket._id}), hub ticket ${matchingNode._server_id ?? '?'}`;
     if (this.debugMode) {
-      console.log(`[DEBUG_MODE] [updateSpinalTicketToCorrectStep] Would move Spinal ticket (MYId: ${clientTicket._id} | ${clientTicket._number}) from "${currentStep.name.get()}" to "${targetStep.name.get()}" to match MerciYanis status ${clientTicket.status}`);
-      return;
+      console.log(`[DEBUG_MODE] ${label}: would move the hub ticket "${currentStep.name.get()}" -> "${targetStep.name.get()}" (MerciYanis status ${clientTicket.status})`);
+      return true;
     }
 
     await spinalServiceTicket.moveTicket(
@@ -643,7 +683,8 @@ export class SyncRunPullApi {
       this.ticketContextNode.getId().get()
     );
 
-    console.log(`[updateSpinalTicketToCorrectStep] Moved Spinal ticket (MYId: ${clientTicket._id} | ${clientTicket._number}) from "${currentStep.name.get()}" to "${targetStep.name.get()}" to match MerciYanis status ${clientTicket.status}`);
+    console.log(`${label}: hub ticket moved "${currentStep.name.get()}" -> "${targetStep.name.get()}" (MerciYanis status ${clientTicket.status})`);
+    return true;
   }
 
   private getMYLocationIdFromRoomName(locationName: string): string | undefined {
@@ -655,17 +696,29 @@ export class SyncRunPullApi {
     return childLocation?._id || parentLocation?._id || undefined;
   }
 
-  private async syncPush() {
+  /**
+   * Creates in MerciYanis the open hub propreté tickets that are not linked to it (CREATE_TICKETS_IN_MERCIYANIS).
+   * Logs a summary at start-up, and afterwards only when a ticket was created, failed or could not be sent.
+   */
+  private async syncPush(isInit = false) {
     if (!this.createInMerciYanis) return;
     const propreteTickets = await this.ticketProcessNodeProprete.findInContext(this.ticketContextNode, (node) => {
       return (node.getType().get() === 'SpinalSystemServiceTicketTypeTicket');
     });
 
+    const stats = { linked: 0, closed: 0, otherName: 0, created: 0, failed: 0 };
+    const problems = new Counts(); // tickets that should go to MerciYanis but cannot, by reason
+    const samples: string[] = [];
+    const problem = (reason: string, ticket: SpinalNode<any>, detail = '') => {
+      problems.add(reason);
+      if (samples.length < 5) samples.push(`"${ticket.getName().get()}" (${ticket._server_id}): ${reason}${detail ? ` ${detail}` : ''}`);
+    };
+
     for (const ticket of propreteTickets) {
       // Ticket data now lives in attributes (category 'default'), not node.info.
       const ticketAttrs = await getTicketInfo(ticket, ['MYId', 'stepId', 'declarer_id', 'description']);
       const MYId = ticketAttrs.MYId;
-      if (MYId) continue; // ticket is already in MY
+      if (MYId) { stats.linked++; continue; } // ticket is already in MY
 
       //const creationDate = ticket.info.creationDate?.get();
       //if (creationDate && creationDate < Date.now() - (7 * 24 * 60 * 60 * 1000)) continue;
@@ -675,7 +728,20 @@ export class SyncRunPullApi {
         return step.id.get() === stepId;
       });
       const stepName = stepNodeRef?.name.get();
-      if (!stepName || ['Clôturée', 'Refusée'].includes(stepName)) continue;
+      if (!stepName || ['Clôturée', 'Refusée'].includes(stepName)) { stats.closed++; continue; }
+
+      // Reverse the CNP ticket name back to the MY ticket name
+      const spinalTicketName = ticket.info.name.get();
+      if (!spinalTicketName.startsWith('CNP-')) { stats.otherName++; continue; } // only sync tickets that follow the CNP naming convention
+
+      const myTicketName = spinalTicketName.substring(4); // remove 'CNP-' prefix to get the MY ticket name to push
+
+      // Get category ID from the ticket name
+      const categoryId = this.mappingTicketNameToMYCategoryId.get(myTicketName);
+      if (!myTicketName || !categoryId) {
+        problem('no MerciYanis category', ticket);
+        continue;
+      }
 
       const elementOfTicket = await this.getNodeFromTicket(ticket);
       // if ticket attached to room node we fetch the MY location from the room name
@@ -704,39 +770,16 @@ export class SyncRunPullApi {
       }
 
       if (!locationName || !libelle) {
-        console.warn(`syncPush: Could not determine location name for ticket ${ticket.getName().get()} (ID: ${ticket._server_id}))`);
+        problem('no room or libelle', ticket);
         continue;
       }
-
-
-
 
       // Get the MY location ID from the room name
       const locationId = this.getMYLocationIdFromRoomName(locationName);
       if (!locationId) {
-        console.warn(`syncPush: Could not find MY location for room name: ${locationName}`);
+        problem('no MerciYanis location', ticket, `for "${locationName}"`);
         continue;
       }
-
-      // Reverse the CNP ticket name back to the MY ticket name
-      const spinalTicketName = ticket.info.name.get();
-      if (!spinalTicketName.startsWith('CNP-')) continue; // only sync tickets that follow the CNP naming convention
-
-      const myTicketName = spinalTicketName.substring(4); // remove 'CNP-' prefix to get the MY ticket name to push
-
-      if (!myTicketName) {
-        console.warn(`syncPush: Could not find/process MY ticket name for Spinal name: ${spinalTicketName}`);
-        continue;
-      }
-
-      // Get category ID from the ticket name
-      const categoryId = this.mappingTicketNameToMYCategoryId.get(myTicketName);
-      if (!categoryId) {
-        console.warn(`syncPush: Could not find MY category for ticket name: ${myTicketName}`);
-        continue;
-      }
-
-
 
       // MY only allows ticket creation with status 'NEW' — we update to the target status right after
       const targetStatus = this.mappingSteps.get(stepName) || 'NEW';
@@ -753,8 +796,8 @@ export class SyncRunPullApi {
       };
 
       if (this.debugMode) {
-        console.log(`[DEBUG_MODE] syncPush: Would create MerciYanis ticket for Spinal ticket "${spinalTicketName}" with payload:`, ticketPayload);
-        console.log(`[DEBUG_MODE] syncPush: Would then store MY id/number/date/location as attributes on the Spinal ticket${targetStatus !== 'NEW' ? ` and set MerciYanis status to "${targetStatus}"` : ' (status stays NEW)'}`);
+        console.log(`[DEBUG_MODE] syncPush: would create a MerciYanis ticket for hub ticket "${spinalTicketName}" (${ticket._server_id}, step "${stepName}") at "${locationName}"${targetStatus !== 'NEW' ? `, then set its status to ${targetStatus}` : ''}`);
+        stats.created++;
         continue;
       }
 
@@ -763,6 +806,7 @@ export class SyncRunPullApi {
       try {
         console.log(`syncPush: Creating ticket in MY for Spinal ticket "${spinalTicketName}" with payload:`, ticketPayload);
         const created = await this.apiClient.createTicket(ticketPayload);
+        stats.created++;
         console.log(`syncPush: Ticket created in MY (ID: ${created._id} | #${created._number}) for Spinal ticket: ${spinalTicketName}`);
         // Ticket data is stored in attributes (category 'default') via the service helper.
         await updateTicketAttributes(ticket, {
@@ -782,10 +826,25 @@ export class SyncRunPullApi {
           }
         }
       } catch (e) {
+        stats.failed++;
         console.error(`syncPush: Failed to create ticket in MY for ${spinalTicketName}:`, e);
       } finally {
         this.currentlyPushingTickets.delete(pushKey);
       }
+    }
+
+    const problemKey = `${problems.format()}|${samples.join('|')}`;
+    const problemsChanged = problemKey !== this.lastPushProblems;
+    this.lastPushProblems = problemKey;
+    if (isInit || stats.created || stats.failed || problemsChanged) {
+      const tag = this.debugMode ? ' [DEBUG_MODE, nothing written]' : '';
+      console.log(
+        `syncPush${tag}: ${propreteTickets.length} hub propreté ticket(s): ${stats.linked} already linked to MerciYanis, ` +
+        `${stats.closed} closed or refused, ${stats.otherName} not named "CNP-...", ` +
+        `${stats.created} ${this.debugMode ? 'to create' : 'created'} in MerciYanis, ${stats.failed} failed` +
+        `${problems.total ? `, ${problems.total} cannot be sent (${problems.format()})` : ''}`
+      );
+      for (const sample of samples) console.log(`  - ${sample}`);
     }
   }
 
@@ -802,7 +861,9 @@ export class SyncRunPullApi {
     // lastSync = 0 on the very first start: everything is imported.
     const lastSync = this.config.lastSync.get();
     const importCutoff = lastSync > 0 ? lastSync - IMPORT_CUTOFF_MARGIN_MS : 0;
-    let skippedBeforeCutoff = 0;
+    const stats = { linked: 0, hubMoved: 0, myUpdated: 0, notInHub: 0, beforeCutoff: 0, completed: 0, failed: 0 };
+    const imported = new Counts(); // by MerciYanis status
+    const noRoom = new Counts(); // by MerciYanis location
 
     const propreteTickets = await this.ticketProcessNodeProprete.findInContext(this.ticketContextNode, (node) => {
       return (node.getType().get() === 'SpinalSystemServiceTicketTypeTicket');
@@ -840,14 +901,17 @@ export class SyncRunPullApi {
     for (const clientTicket of tickets) {
       const match = syncedTicketNodes.find((t) => t.MYId === clientTicket._id);
       if (match) {
-        // console.log(`Ticket ${clientTicket.title} (ID: ${clientTicket._id}) already exists. Checking for updates...`);
-        if (match.category === 'proprete') {
-          await this.updateSpinalTicketToCorrectStep(clientTicket, match.node);
+        stats.linked++;
+        if (match.category === 'proprete' && await this.updateSpinalTicketToCorrectStep(clientTicket, match.node)) {
+          stats.hubMoved++;
         }
-        await this.updateMerciYanisTicketToCorrectStep(clientTicket, match.node);
+        if (await this.updateMerciYanisTicketToCorrectStep(clientTicket, match.node)) {
+          stats.myUpdated++;
+        }
         continue; // move to next ticket after handling the update
       }
 
+      stats.notInHub++;
       if (updateOnly) {
         continue;
       }
@@ -855,16 +919,20 @@ export class SyncRunPullApi {
       // Do not import the history: only tickets created since the previous run (see IMPORT_CUTOFF_MARGIN_MS).
       const createdAt = new Date(clientTicket._createdAt).getTime();
       if (!Number.isNaN(createdAt) && createdAt < importCutoff) {
-        skippedBeforeCutoff++;
+        stats.beforeCutoff++;
+        continue;
+      }
+
+      // IMPORT_COMPLETED_TICKETS=0: a ticket already completed in MerciYanis would land straight in Clôturée.
+      if (!this.importCompleted && clientTicket.status === 'COMPLETED') {
+        stats.completed++;
         continue;
       }
 
       // Ticket does not exist, create it
-      // console.log(
-      //   `Creating ticket from fetch: ${clientTicket.title} (ID: ${clientTicket._id})`
-      // );
+      const title = clientTicket.title.trim();
       const ticketInfo = {
-        name: this.mappingTicketNames.get(clientTicket.title.trim())?.ticketName || clientTicket.title.trim(),
+        name: this.mappingTicketNames.get(title)?.ticketName || title,
         description: clientTicket.description || '',
         MYId: clientTicket._id,
         MYNumber: clientTicket._number,
@@ -874,28 +942,33 @@ export class SyncRunPullApi {
       };
 
       // gmaoId stays on node.info (the one field not in attributes); we write it after creation.
-      const needsGmaoId = TITLES_BLOCKED_FOR_MISSION.includes(clientTicket.title.trim());
+      const needsGmaoId = TITLES_BLOCKED_FOR_MISSION.includes(title);
 
       try {
-        const roomNode = this.getRoomNodeFromLocationName(ticketInfo.location!);
+        const roomNode = ticketInfo.location ? this.getRoomNodeFromLocationName(ticketInfo.location) : null;
         if (!roomNode) {
+          noRoom.add(ticketInfo.location || '(no location)');
           continue;
         }
 
+        const processName = this.getProcessNodeFromTicketName(title).getName().get();
+        const steps = this.getStepsFromTicketName(title);
+        const targetStep = steps.find(step => step.name.get() === this.getSpinalStepFromClientStep(clientTicket.status));
+        const label = `MY #${clientTicket._number} "${title}" (${clientTicket.status}, created ${ticketInfo.date})`;
+        const where = `into "${processName}"${targetStep ? `, step "${targetStep.name.get()}"` : ''}, room "${roomNode.getName().get()}"${needsGmaoId ? ' (+ gmaoId=-1)' : ''}`;
+
         if (this.debugMode) {
-          const moveNote = clientTicket.status != 'NEW' ? ` then move it to the step matching status "${clientTicket.status}"` : '';
-          const gmaoNote = needsGmaoId ? ' (+ gmaoId=-1 on node.info)' : '';
-          console.log(`[DEBUG_MODE] syncFromFetch: Would create Spinal ticket "${ticketInfo.name}" at room "${roomNode.getName().get()}"${gmaoNote}${moveNote}`, ticketInfo);
+          console.log(`[DEBUG_MODE] ${label}: would be imported ${where}`);
+          imported.add(clientTicket.status);
           continue;
         }
 
         const ticketNodeId = await spinalServiceTicket.addTicket(
           ticketInfo,
-          this.getProcessNodeFromTicketName(clientTicket.title.trim()).getId().get(),
+          this.getProcessNodeFromTicketName(title).getId().get(),
           this.ticketContextNode.getId().get(),
           roomNode.getId().get()
         );
-        //console.log('Ticket created from fetch: ', ticketNodeId);
         if (typeof ticketNodeId !== 'string') {
           throw new Error('The spinal ticket creation did not return a valid ticket node id');
         }
@@ -906,20 +979,36 @@ export class SyncRunPullApi {
         if (clientTicket.status != 'NEW') {
           await spinalServiceTicket.moveTicket(
             ticketNodeId,
-            this.getStepsFromTicketName(clientTicket.title.trim())[0]?.id.get(),
-            this.getStepsFromTicketName(clientTicket.title.trim()).find(step => step.name.get() === this.getSpinalStepFromClientStep(clientTicket.status))?.id.get(),
+            steps[0]?.id.get(),
+            targetStep?.id.get(),
             this.ticketContextNode.getId().get()
           );
         }
-
+        imported.add(clientTicket.status);
+        console.log(`${label}: imported ${where}`);
       } catch (e) {
-        console.error('Error creating ticket from fetch:', e);
+        stats.failed++;
+        console.error(`Error importing MerciYanis ticket #${clientTicket._number} (${clientTicket._id}):`, e);
       }
     }
 
-    if (skippedBeforeCutoff > 0) {
-      console.log(`syncFromFetch: ${skippedBeforeCutoff} MerciYanis ticket(s) missing from the hub but created before ${new Date(importCutoff).toISOString()} (last sync - 1h): not imported.`);
+    // Summary of the pass
+    const tag = this.debugMode ? ' [DEBUG_MODE, nothing written]' : '';
+    const linked = `${stats.linked} linked to a hub ticket (hub moved forward: ${stats.hubMoved}, MerciYanis status updated: ${stats.myUpdated})`;
+    if (updateOnly) {
+      console.log(`syncFromFetch${tag}: ${tickets.length} MerciYanis ticket(s): ${linked}, ${stats.notInHub} not in the hub (imported only at start-up or by webhook)`);
+      return;
     }
+    console.log(`syncFromFetch${tag}: ${tickets.length} MerciYanis ticket(s): ${linked}, ${stats.notInHub} not in the hub`);
+    console.log(`  - ${this.debugMode ? 'to import' : 'imported'}: ${imported.total}${imported.total ? ` (${imported.format(MY_STATUSES)})` : ''}`);
+    const skipped: string[] = [];
+    skipped.push(importCutoff > 0
+      ? `${stats.beforeCutoff} created before ${new Date(importCutoff).toISOString()} (last sync - 1h)`
+      : `none skipped by date: lastSync = 0 (first start${this.debugMode ? ', or only DEBUG_MODE runs so far' : ''}), so the whole MerciYanis history is imported`);
+    if (stats.completed) skipped.push(`${stats.completed} already COMPLETED (IMPORT_COMPLETED_TICKETS=0)`);
+    if (noRoom.total) skipped.push(`${noRoom.total} without a hub room (${noRoom.format([], 10)})`);
+    if (stats.failed) skipped.push(`${stats.failed} failed`);
+    console.log(`  - not imported: ${skipped.join(', ')}`);
   }
 
   async init(): Promise<void> {
@@ -927,11 +1016,16 @@ export class SyncRunPullApi {
     if (this.debugMode) {
       console.log('⚠️  [DEBUG_MODE] Dry-run enabled — no real modifications will be made; all writes are logged only.');
     }
+    // The values actually used, after parsing (an invalid value is reported above it with a warning).
     console.log(
-      `Options: IGNORE_COMPTAGE_PASSAGE=${this.ignoreComptagePassage ? 1 : 0}, ` +
+      `Options: DEBUG_MODE=${this.debugMode ? 1 : 0}, ` +
+      `IGNORE_COMPTAGE_PASSAGE=${this.ignoreComptagePassage ? 1 : 0}, ` +
       `CREATE_TICKETS_IN_MERCIYANIS=${this.createInMerciYanis ? 1 : 0}, ` +
-      `UPDATE_TICKETS_IN_MERCIYANIS=${this.updateInMerciYanis ? 1 : 0}`
+      `UPDATE_TICKETS_IN_MERCIYANIS=${this.updateInMerciYanis ? 1 : 0}, ` +
+      `IMPORT_COMPLETED_TICKETS=${this.importCompleted ? 1 : 0}`
     );
+    const lastSync = this.config.lastSync.get();
+    console.log(`lastSync: ${lastSync > 0 ? new Date(lastSync).toISOString() : '0 (never synced: every MerciYanis ticket missing from the hub will be imported)'}`);
     if (process.env.SYNC_HUB_TO_MERCIYANIS !== undefined) {
       console.warn('SYNC_HUB_TO_MERCIYANIS is no longer used: set CREATE_TICKETS_IN_MERCIYANIS and UPDATE_TICKETS_IN_MERCIYANIS instead.');
     }
@@ -976,7 +1070,7 @@ export class SyncRunPullApi {
       const tickets = await this.fetchMerciYanisTickets();
       await this.syncFromFetch(tickets);
 
-      await this.syncPush();
+      await this.syncPush(true);
       if (this.debugMode) {
         console.log('[DEBUG_MODE] Would update config.lastSync');
       } else {
@@ -1006,7 +1100,7 @@ export class SyncRunPullApi {
 
         await this.syncPush();
 
-        console.log('... Run finished !');
+        console.log(`... Run finished in ${((Date.now() - before) / 1000).toFixed(1)} s`);
         if (this.debugMode) {
           console.log('[DEBUG_MODE] Would update config.lastSync');
         } else {

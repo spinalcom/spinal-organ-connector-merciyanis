@@ -28,22 +28,46 @@ SPINAL_CONFIG_PATH=                         # The path of the config file in the
 Optional flags (`1`/`0`, also `true`/`false`, `yes`/`no`, `on`/`off`). When unset, the connector keeps its historical behaviour:
 
 ```bash
-IGNORE_COMPTAGE_PASSAGE=1                   # 1 (default): "Comptage de passage" tickets from MerciYanis are neither imported nor updated in the hub.
-                                            # 0: they are imported into the propreté process like the other propreté tickets
-                                            #    (with gmaoId = -1 so that the Mission connector does not push them).
-CREATE_TICKETS_IN_MERCIYANIS=1              # 1 (default): hub propreté tickets that do not come from MerciYanis are created there.
-                                            # 0: no ticket is ever created in MerciYanis.
-UPDATE_TICKETS_IN_MERCIYANIS=1              # 1 (default): when a hub ticket linked to MerciYanis (MYId) is at a more advanced step than its
-                                            #    MerciYanis status, the status is pushed to MerciYanis, whoever handles the ticket
-                                            #    (Mission, SPIE, Challancin...), so MerciYanis tickets do not stay open forever.
-                                            # 0: MerciYanis statuses are never changed.
-DEBUG_MODE=1                                # Dry-run: every write (hub and MerciYanis) is logged instead of executed.
+# Dry-run: every write (hub and MerciYanis) is logged instead of executed.
+# Any value other than 0/false/no/off also means dry-run.
+DEBUG_MODE=1
+
+# 1 (default): "Comptage de passage" tickets from MerciYanis are neither imported nor updated in the hub.
+# 0: they are imported into the propreté process like the other propreté tickets
+#    (with gmaoId = -1 so that the Mission connector does not push them).
+IGNORE_COMPTAGE_PASSAGE=1
+
+# 1 (default): hub propreté tickets that do not come from MerciYanis are created there.
+# 0: no ticket is ever created in MerciYanis.
+CREATE_TICKETS_IN_MERCIYANIS=1
+
+# 1 (default): when a hub ticket linked to MerciYanis (MYId) is at a more advanced step than its
+#    MerciYanis status, the status is pushed to MerciYanis, whoever handles the ticket
+#    (Mission, SPIE, Challancin...), so MerciYanis tickets do not stay open forever.
+# 0: MerciYanis statuses are never changed.
+UPDATE_TICKETS_IN_MERCIYANIS=1
+
+# 1 (default): MerciYanis tickets missing from the hub are imported whatever their status.
+# 0: the ones already COMPLETED in MerciYanis are not imported (no new ticket straight in Clôturée).
+IMPORT_COMPLETED_TICKETS=1
 ```
+
+Put comments on their own line. dotenv 8 keeps an end-of-line comment as part of the value (`FLAG=0   # comment` reads as `0   # comment`). The flags above ignore it, but no other variable does.
 
 Status sync rules:
 
 - Statuses only ever move **forward**, in both directions: MerciYanis → hub when MerciYanis is ahead, hub → MerciYanis when the hub is ahead. A reopening in MerciYanis is therefore not applied to the hub.
-- At start-up, MerciYanis tickets missing from the hub are imported only if they were created after the previous `lastSync` of the organ, minus 1 hour. Older ones are history and are skipped (the log gives their count). On the very first start (`lastSync = 0`), everything is imported.
+- At start-up, MerciYanis tickets missing from the hub are imported only if they were created after the previous `lastSync` of the organ, minus 1 hour. Older ones are history and are skipped (the log gives their count). On the very first start (`lastSync = 0`), the whole MerciYanis history is imported, completed tickets included unless `IMPORT_COMPLETED_TICKETS=0`.
+- `DEBUG_MODE` never writes `lastSync`, so every dry-run start behaves like the very first start.
+- After start-up, new MerciYanis tickets are imported only through the `CREATE_TICKET` webhook. The periodic sync only updates tickets that are already linked.
+
+Logs:
+
+- At start-up: the build date (`npm run build`) and Node version, then `Options:` with the values actually used, then `lastSync`. An invalid flag value is reported just above, with the value used instead.
+- Each fetch: the number of MerciYanis tickets per title and status. After start-up, the detail is printed again only when the counts change.
+- `syncFromFetch`: how many tickets are linked to a hub ticket, moved forward in the hub, updated in MerciYanis, imported (per status), and not imported (per reason: date, already completed, no hub room).
+- `syncPush`: how many hub propreté tickets were created in MerciYanis, and why the others were not. After start-up, it is printed only when something was created or failed, or when the reasons change.
+- In `DEBUG_MODE`, every line describing a write starts with `[DEBUG_MODE]` and the summaries say `nothing written`.
 
 
 ### Installation

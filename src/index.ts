@@ -23,10 +23,21 @@
  */
 require("axios-debug-log");
 
+import { statSync } from "fs";
 import { OrganProcess } from "./processes/OrganProcess";
 import { startServer } from "./server";
 
+/** Date of `npm run build` (mtime of this compiled file), to spot a deployment that was not rebuilt. */
+function buildDate(): string {
+  try {
+    return statSync(__filename).mtime.toISOString();
+  } catch {
+    return "unknown";
+  }
+}
+
 async function main() {
+  console.log(`spinal-organ-connector-merciyanis: build ${buildDate()}, node ${process.version}`);
   const organ = new OrganProcess();
   await organ.init();
 
