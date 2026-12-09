@@ -52,7 +52,7 @@ UPDATE_TICKETS_IN_MERCIYANIS=1
 IMPORT_COMPLETED_TICKETS=1
 ```
 
-Put comments on their own line. dotenv 8 keeps an end-of-line comment as part of the value (`FLAG=0   # comment` reads as `0   # comment`). The flags above ignore it, but no other variable does.
+Put comments on their own line. The .env reader (dotenv) cuts an unquoted value at the first `#`: `FLAG=0   # comment` reads as `0`, and `PASSWORD=ab#cd` reads as `ab`. Put values that contain `#` in quotes (`PASSWORD="ab#cd"`).
 
 Status sync rules:
 

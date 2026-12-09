@@ -1,4 +1,4 @@
-import axios, { AxiosInstance, AxiosRequestConfig } from 'axios';
+import axios, { AxiosHeaders, AxiosInstance, AxiosRequestConfig } from 'axios';
 import fs from 'fs';
 import path from 'path';
 import { ILocation } from '../../interfaces/api/ILocation';
@@ -53,7 +53,7 @@ export class ClientApi {
 
     // Attach common headers & auth automatically
     this.axios.interceptors.request.use((cfg) => {
-      cfg.headers = cfg.headers ?? {};
+      cfg.headers = cfg.headers ?? new AxiosHeaders();
       cfg.headers['X-MerciYanis-Workspace'] = process.env.CLIENT_API_WORKSPACE!;
       cfg.headers['User-Agent'] = process.env.CLIENT_API_USER_AGENT!;
       if (this.accessToken) {
