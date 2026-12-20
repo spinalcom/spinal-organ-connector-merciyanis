@@ -30,7 +30,7 @@
   "author": "",
   "license": "Free_Software_License_Agreement.pdf",
   "engines": {
-    "node": ">=24"
+    "node": ">=20.19"
   },
   "spinalDependencies": {
     "spinal-core-connectorjs": "spinal-core-connectorjs",
