@@ -64,6 +64,12 @@ const TITLES_BLOCKED_FOR_MISSION = ['Propreté', 'Consommables', COMPTAGE_PASSAG
  */
 const IMPORT_CUTOFF_MARGIN_MS = 60 * 60 * 1000;
 
+/**
+ * Title used to find the domain (process) of a ticket. ICV titles have a prefix and sometimes a final number:
+ * "MerciYanis - Fuite d'eau" -> "Fuite d'eau", "MerciYanis - Besoin de nettoyage (25)" -> "Besoin de nettoyage".
+ */
+const titleKey = (title: string) => title.trim().replace(/^MerciYanis - /, '').replace(/ \(\d+\)$/, '');
+
 /** Location names are compared without regard to case or surrounding spaces. */
 const locationKey = (name: string) => name.trim().toLowerCase();
 
@@ -90,11 +96,11 @@ export class SyncRunPullApi {
 
   private seenDeliveries = new Set<string>(); // basic idempotency
   private mappingSteps = new Map<string, 'NEW' | 'PENDING' | 'IN_PROGRESS' | 'COMPLETED'>(); // map<stepName, clientStepName>
-  private mappingTicketNames = new Map<string, { ticketName: string, processName: string }>();
+  private mappingTicketNames = new Map<string, { ticketName?: string, processName: string }>(); // map<titleKey, ...>; without ticketName, the hub ticket keeps the MerciYanis title
   private mappingTicketNameToMYCategoryId = new Map<string, string>(); // map<MY ticket name, MY category id>
   private allStepNames = ['Attente de lect.avant Execution', 'Attente de réalisation', 'Réalisation partielle', 'Clôturée', 'Refusée']
   private allClientStepNames = ['NEW', 'PENDING', 'IN_PROGRESS', 'COMPLETED', 'COMPLETED']
-  private ticketNamesPlomberie = ["Fuite d'eau / Robinetterie"]
+  private ticketNamesPlomberie = ["Fuite d'eau / Robinetterie", "Fuite d'eau"]
   private ticketNamesElectricite = ["Eclairage"]
 
   private roomNodes: SpinalNode<any>[] = [];
@@ -163,6 +169,12 @@ export class SyncRunPullApi {
     this.mappingTicketNames.set('Problème tablettes sanitaires', { ticketName: "CNP-Problème tablettes sanitaires", processName: process.env.TICKET_PROCESS_PROPRETE! });
     //  This should not really be used since these tickets will never be created from MY but rather from Spinal, but we put it here for consistency and in case we want to create them from MY in the future
     this.mappingTicketNames.set('Poubelles - traitement des déchets', { ticketName: "CNP-Poubelles - traitement des déchets", processName: process.env.TICKET_PROCESS_PROPRETE! });
+
+    // ICV titles
+    for (const title of ['Besoin de nettoyage', 'Incident propreté', "Plus d'essuie main", 'Plus de papier toilette', 'Plus de savon']) {
+      this.mappingTicketNames.set(title, { processName: process.env.TICKET_PROCESS_PROPRETE! });
+    }
+    this.mappingTicketNames.set("Fuite d'eau", { processName: process.env.TICKET_PROCESS_PLOMBERIE! });
 
     this.mappingTicketNameToMYCategoryId.set('Consommables sanitaires', '019a0b26-e3b3-71fc-98b7-991a1228178c');
     this.mappingTicketNameToMYCategoryId.set('Problème propreté', '019a0b27-0e95-708c-b91a-9a36f6855712');
@@ -334,7 +346,7 @@ export class SyncRunPullApi {
 
   private getProcessNodeFromTicketName(ticketName: string): SpinalNode<any> {
     const processNode = [this.ticketProcessNodeProprete, this.ticketProcessNodePlomberie, this.ticketProcessNodeElectricite].find((node) => {
-      return node.getName().get() === this.mappingTicketNames.get(ticketName)?.processName
+      return node.getName().get() === this.mappingTicketNames.get(titleKey(ticketName))?.processName
     });
 
     if (!processNode) {
@@ -346,10 +358,10 @@ export class SyncRunPullApi {
   }
 
   private getStepsFromTicketName(ticketName: string): SpinalNodeRef[] {
-    if (this.ticketNamesPlomberie.includes(ticketName)) {
+    if (this.ticketNamesPlomberie.includes(titleKey(ticketName))) {
       return this.ticketPlomberieStepNodes;
     }
-    else if (this.ticketNamesElectricite.includes(ticketName)) {
+    else if (this.ticketNamesElectricite.includes(titleKey(ticketName))) {
       return this.ticketElectriciteStepNodes;
     }
     // default
@@ -468,7 +480,7 @@ export class SyncRunPullApi {
       const parent_location = this.MYLocations.find(loc => loc._id === location_child.parent);
 
       const ticketInfo = {
-        name: this.mappingTicketNames.get(ticketMerciYanis.title.trim())?.ticketName || ticketMerciYanis.title.trim(),
+        name: this.mappingTicketNames.get(titleKey(ticketMerciYanis.title))?.ticketName || ticketMerciYanis.title.trim(),
         description: ticketMerciYanis.description || '',
         MYId: ticketMerciYanis._id,
         MYNumber: ticketMerciYanis._number,
@@ -638,7 +650,8 @@ export class SyncRunPullApi {
 
     const byTitle = new Map<string, Counts>();
     for (const ticket of tickets) {
-      const title = ticket.title?.trim() || '(no title)';
+      // On ICV the title ends with a number that changes ("Besoin de nettoyage (25)"): one line for all of them, not hundreds.
+      const title = ticket.title?.trim().replace(/ \(\d+\)$/, ' (N)') || '(no title)';
       if (!byTitle.has(title)) byTitle.set(title, new Counts());
       byTitle.get(title)!.add(ticket.status);
     }
@@ -1023,7 +1036,7 @@ export class SyncRunPullApi {
       // Ticket does not exist, create it
       const title = clientTicket.title.trim();
       const ticketInfo = {
-        name: this.mappingTicketNames.get(title)?.ticketName || title,
+        name: this.mappingTicketNames.get(titleKey(title))?.ticketName || title,
         description: clientTicket.description || '',
         MYId: clientTicket._id,
         MYNumber: clientTicket._number,

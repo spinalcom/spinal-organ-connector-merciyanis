@@ -64,6 +64,19 @@ ROOM_LOCATION_ATTRIBUTE=MERCIYANIS/parent_position_name
 
 Put comments on their own line. The .env reader (dotenv) cuts an unquoted value at the first `#`: `FLAG=0   # comment` reads as `0`, and `PASSWORD=ab#cd` reads as `ab`. Put values that contain `#` in quotes (`PASSWORD="ab#cd"`).
 
+Domain (process) of an imported ticket: it depends on its MerciYanis title, the names of the 3 processes come from the `.env`.
+
+| MerciYanis title | Process | Hub ticket name |
+|---|---|---|
+| ACV: `Propreté`, `Consommables`, `Comptage de passage`, `Problème tablettes sanitaires`, `Poubelles - traitement des déchets` | `TICKET_PROCESS_PROPRETE` | `CNP-...` |
+| ACV: `Fuite d'eau / Robinetterie` | `TICKET_PROCESS_PLOMBERIE` | `CNP-Fuite d'eau` |
+| ACV: `Eclairage` | `TICKET_PROCESS_ELEC` | `CNP-Défaut d'éclairage` |
+| ICV: `Besoin de nettoyage`, `Incident propreté`, `Plus d'essuie main`, `Plus de papier toilette`, `Plus de savon` | `TICKET_PROCESS_PROPRETE` | the MerciYanis title |
+| ICV: `Fuite d'eau` | `TICKET_PROCESS_PLOMBERIE` | the MerciYanis title |
+| any other title | `TICKET_PROCESS_PROPRETE`, with a warning in the logs | the MerciYanis title |
+
+The prefix `MerciYanis - ` and a final number (`... (25)`) are ignored to find the process. ICV cleaning tickets do not get `gmaoId = -1`: put `GMAO.excludeMission = true` on the propreté process so that the Mission connector does not push them.
+
 Status sync rules:
 
 - Statuses only ever move **forward**, in both directions: MerciYanis → hub when MerciYanis is ahead, hub → MerciYanis when the hub is ahead. A reopening in MerciYanis is therefore not applied to the hub.
@@ -76,7 +89,7 @@ Status sync rules:
 Logs:
 
 - At start-up: the build date (`npm run build`) and Node version, then `Options:` with the values actually used, then `lastSync`. An invalid flag value is reported just above, with the value used instead.
-- Each fetch: the number of MerciYanis tickets per title and status. After start-up, the detail is printed again only when the counts change.
+- Each fetch: the number of MerciYanis tickets per title and status (titles that only differ by a final number, `... (25)`, are counted together as `... (N)`). After start-up, the detail is printed again only when the counts change.
 - With `ROOM_LOCATION_ATTRIBUTE`, at start-up: how many hub rooms of `ROOM_GROUP_NAME` have a location name, and which of these names do not exist in MerciYanis.
 - `syncFromFetch`: how many tickets are linked to a hub ticket, moved forward in the hub, updated in MerciYanis, imported (per status), and not imported (per reason: date, already completed, no hub room).
 - `syncPush`: how many hub propreté tickets were created in MerciYanis, and why the others were not. After start-up, it is printed only when something was created or failed, or when the reasons change.
