@@ -317,7 +317,7 @@ export class SyncRunPullApi {
     }
   }
 
-  /** Start-up check of ROOM_LOCATION_ATTRIBUTE: how many hub rooms have a location, and does it exist in MerciYanis? */
+  /** Start-up check of ROOM_LOCATION_ATTRIBUTE, both ways: hub rooms unknown in MerciYanis, and MerciYanis locations without a hub room. */
   private logRoomLocations(): void {
     if (!this.roomLocationAttribute) return;
     const { category, label } = this.roomLocationAttribute;
@@ -328,6 +328,16 @@ export class SyncRunPullApi {
       `${this.roomsByLocation.size - unknown.length} found in MerciYanis`
     );
     if (unknown.length) console.warn(`  - not in MerciYanis: ${unknown.slice(0, 10).join(', ')}${unknown.length > 10 ? ', ...' : ''}`);
+
+    // A ticket is on a final location, and its room is found with the parent of that location.
+    const locations = this.MYLocations.filter((loc) => !loc._isDeleted);
+    const parentIds = new Set(locations.map((loc) => loc.parent).filter(Boolean));
+    const ticketParentIds = new Set(locations.filter((loc) => loc.parent && !parentIds.has(loc._id)).map((loc) => loc.parent));
+    const withoutRoom = locations.filter((loc) => ticketParentIds.has(loc._id) && !this.roomsByLocation.has(locationKey(loc.name ?? '')));
+    if (withoutRoom.length) {
+      const names = withoutRoom.map((loc) => loc.name).sort();
+      console.warn(`  - ${names.length} MerciYanis location(s) without a hub room, their tickets are not imported: ${names.slice(0, 50).join(', ')}${names.length > 50 ? ', ...' : ''}`);
+    }
   }
 
   getRoomNodeFromLocationName(locationName: string): SpinalNode<any> | null {

@@ -90,7 +90,7 @@ Logs:
 
 - At start-up: the build date (`npm run build`) and Node version, then `Options:` with the values actually used, then `lastSync`. An invalid flag value is reported just above, with the value used instead.
 - Each fetch: the number of MerciYanis tickets per title and status (titles that only differ by a final number, `... (25)`, are counted together as `... (N)`). After start-up, the detail is printed again only when the counts change.
-- With `ROOM_LOCATION_ATTRIBUTE`, at start-up: how many hub rooms of `ROOM_GROUP_NAME` have a location name, and which of these names do not exist in MerciYanis.
+- With `ROOM_LOCATION_ATTRIBUTE`, at start-up: how many hub rooms of `ROOM_GROUP_NAME` have a location name, which of these names do not exist in MerciYanis, and which MerciYanis locations have no hub room (their tickets are not imported).
 - `syncFromFetch`: how many tickets are linked to a hub ticket, moved forward in the hub, updated in MerciYanis, imported (per status), and not imported (per reason: date, already completed, no hub room).
 - `syncPush`: how many hub propreté tickets were created in MerciYanis, and why the others were not. After start-up, it is printed only when something was created or failed, or when the reasons change.
 - In `DEBUG_MODE`, every line describing a write starts with `[DEBUG_MODE]` and the summaries say `nothing written`.
