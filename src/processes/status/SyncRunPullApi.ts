@@ -43,6 +43,7 @@ import { ITicket } from '../../interfaces/api/ITicket';
 import { TicketWebhookPayload } from '../../interfaces/api/IWebhook';
 import { envFlag } from '../../utils/envFlag';
 import { envDate } from '../../utils/envDate';
+import { envAttribute } from '../../utils/envAttribute';
 import { Counts } from '../../utils/counts';
 import { readTicketInfo } from '../../utils/readTicketInfo';
 
@@ -62,6 +63,9 @@ const TITLES_BLOCKED_FOR_MISSION = ['Propreté', 'Consommables', COMPTAGE_PASSAG
  * were created after the previous lastSync minus this margin (the margin covers the end of the previous run).
  */
 const IMPORT_CUTOFF_MARGIN_MS = 60 * 60 * 1000;
+
+/** Location names are compared without regard to case or surrounding spaces. */
+const locationKey = (name: string) => name.trim().toLowerCase();
 
 /**
  * Main purpose of this class is to pull data from client.
@@ -95,6 +99,9 @@ export class SyncRunPullApi {
 
   private roomNodes: SpinalNode<any>[] = [];
 
+  /** Hub rooms by locationKey, only with ROOM_LOCATION_ATTRIBUTE. */
+  private roomsByLocation = new Map<string, SpinalNode<any>>();
+
   private MYLocations: any[] = [];
 
   private currentlyPushingTickets = new Set<string>(); // guards against webhook race during syncPush
@@ -125,6 +132,10 @@ export class SyncRunPullApi {
   // It replaces lastSync as the import limit, so a ticket whose import failed is retried at each start-up.
   // NaN when the value is invalid: nothing is imported.
   private startDate = envDate('MERCIYANIS_START_DATE');
+
+  // ROOM_LOCATION_ATTRIBUTE (default: none): "CATEGORY/attribute" of the hub rooms that holds the name of their
+  // MerciYanis (parent) location. Unset = the room name contains the location name (ACV).
+  private roomLocationAttribute = envAttribute('ROOM_LOCATION_ATTRIBUTE');
 
   /** Per-title counts of the previous fetch, to log them only when they change. */
   private lastFetchCounts?: string;
@@ -269,7 +280,48 @@ export class SyncRunPullApi {
 
   }
 
+  /** Name of the MerciYanis (parent) location of a hub room, undefined when the room has no value in ROOM_LOCATION_ATTRIBUTE. */
+  private async getLocationNameOfRoom(room: SpinalNode<any>): Promise<string | undefined> {
+    if (!this.roomLocationAttribute) return room.getName().get().substring(0, 8);
+    const { category, label } = this.roomLocationAttribute;
+    // Unlike findOneAttributeInCategory, this never writes to the hub (no upgradeDate), so it is safe in DEBUG_MODE.
+    const [attribute] = await serviceDocumentation.getAttributesByCategory(room, category, label);
+    return attribute?.value.get()?.toString().trim() || undefined;
+  }
+
+  /** Fills roomsByLocation (ROOM_LOCATION_ATTRIBUTE). When several rooms share a location, the first one gets its tickets. */
+  private async indexRoomsByLocation(): Promise<void> {
+    this.roomsByLocation.clear();
+    if (!this.roomLocationAttribute) return;
+    for (const room of this.roomNodes) {
+      const locationName = await this.getLocationNameOfRoom(room);
+      if (!locationName) continue;
+      const first = this.roomsByLocation.get(locationKey(locationName));
+      if (first) {
+        console.warn(`Hub rooms "${first.getName().get()}" and "${room.getName().get()}" have the same MerciYanis location "${locationName}": its tickets go to the first one`);
+      } else {
+        this.roomsByLocation.set(locationKey(locationName), room);
+      }
+    }
+  }
+
+  /** Start-up check of ROOM_LOCATION_ATTRIBUTE: how many hub rooms have a location, and does it exist in MerciYanis? */
+  private logRoomLocations(): void {
+    if (!this.roomLocationAttribute) return;
+    const { category, label } = this.roomLocationAttribute;
+    const known = new Set(this.MYLocations.map((loc) => locationKey(loc.name ?? '')));
+    const unknown = [...this.roomsByLocation].filter(([key]) => !known.has(key)).map(([key, room]) => `"${key}" (${room.getName().get()})`);
+    console.log(
+      `Rooms matched by ${category}/${label}: ${this.roomsByLocation.size} location(s) for ${this.roomNodes.length} hub room(s), ` +
+      `${this.roomsByLocation.size - unknown.length} found in MerciYanis`
+    );
+    if (unknown.length) console.warn(`  - not in MerciYanis: ${unknown.slice(0, 10).join(', ')}${unknown.length > 10 ? ', ...' : ''}`);
+  }
+
   getRoomNodeFromLocationName(locationName: string): SpinalNode<any> | null {
+    if (this.roomLocationAttribute) {
+      return this.roomsByLocation.get(locationKey(locationName)) ?? null;
+    }
     const roomNode = this.roomNodes.find((room) => {
       return room.getName().get().includes(locationName);
     });
@@ -724,12 +776,13 @@ export class SyncRunPullApi {
   }
 
   private getMYLocationIdFromRoomName(locationName: string): string | undefined {
-    const parentLocation = this.MYLocations.find(loc => loc.name?.includes(locationName));
-    // if (!parentLocation) return undefined;
-    // return parentLocation._id;
-    // // We need a child location under this parent to match the MY ticket structure
+    const parentLocation = this.MYLocations.find(loc => this.roomLocationAttribute
+      ? locationKey(loc.name ?? '') === locationKey(locationName)
+      : loc.name?.includes(locationName));
+    if (!parentLocation) return undefined;
+    // We need a child location under this parent to match the MY ticket structure
     const childLocation = this.MYLocations.find(loc => loc.parent === parentLocation._id);
-    return childLocation?._id || parentLocation?._id || undefined;
+    return childLocation?._id || parentLocation._id;
   }
 
   /**
@@ -786,7 +839,7 @@ export class SyncRunPullApi {
       let locationName = undefined;
       let libelle = undefined;
       if (elementOfTicket && elementOfTicket.info.type.get() === 'geographicRoom') {
-        locationName = elementOfTicket.getName().get().substring(0, 8);
+        locationName = await this.getLocationNameOfRoom(elementOfTicket);
         libelle = locationName;
       }
       if (elementOfTicket && elementOfTicket.info.type.get() === 'BIMObject') {
@@ -801,7 +854,9 @@ export class SyncRunPullApi {
         });
 
         if (roomNode) {
-          locationName = roomNode.getName().get().substring(0, 8);
+          locationName = await this.getLocationNameOfRoom(roomNode);
+          // Without REFERENTIEL/libelle on the equipment (ICV), the description gives the location name.
+          if (this.roomLocationAttribute) libelle = libelle || locationName;
         }
       }
 
@@ -1100,6 +1155,7 @@ export class SyncRunPullApi {
       );
 
       this.roomNodes = await this.getRoomNodes();
+      await this.indexRoomsByLocation();
 
 
       bus.on('CREATE_TICKET', this.onCreateTicket);
@@ -1109,6 +1165,7 @@ export class SyncRunPullApi {
 
 
       this.MYLocations = await this.apiClient.getAllLocations();
+      this.logRoomLocations();
       const tickets = await this.fetchMerciYanisTickets();
       await this.syncFromFetch(tickets);
 

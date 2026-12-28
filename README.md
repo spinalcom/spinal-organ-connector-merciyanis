@@ -55,6 +55,11 @@ IMPORT_COMPLETED_TICKETS=1
 # Set: MerciYanis tickets created before this date are never imported, at start-up or by webhook.
 #      Always give a time (local time): a date alone is read as UTC. An invalid date blocks every import.
 MERCIYANIS_START_DATE=2027-01-05T00:00
+
+# How the hub room of a MerciYanis ticket is found, from the name of the parent of the ticket's location.
+# Empty (default, ACV): the room name contains that name.
+# CATEGORY/attribute (ICV): this attribute of the room is equal to that name. An invalid value stops the connector.
+ROOM_LOCATION_ATTRIBUTE=MERCIYANIS/parent_position_name
 ```
 
 Put comments on their own line. The .env reader (dotenv) cuts an unquoted value at the first `#`: `FLAG=0   # comment` reads as `0`, and `PASSWORD=ab#cd` reads as `ab`. Put values that contain `#` in quotes (`PASSWORD="ab#cd"`).
@@ -72,6 +77,7 @@ Logs:
 
 - At start-up: the build date (`npm run build`) and Node version, then `Options:` with the values actually used, then `lastSync`. An invalid flag value is reported just above, with the value used instead.
 - Each fetch: the number of MerciYanis tickets per title and status. After start-up, the detail is printed again only when the counts change.
+- With `ROOM_LOCATION_ATTRIBUTE`, at start-up: how many hub rooms of `ROOM_GROUP_NAME` have a location name, and which of these names do not exist in MerciYanis.
 - `syncFromFetch`: how many tickets are linked to a hub ticket, moved forward in the hub, updated in MerciYanis, imported (per status), and not imported (per reason: date, already completed, no hub room).
 - `syncPush`: how many hub propreté tickets were created in MerciYanis, and why the others were not. After start-up, it is printed only when something was created or failed, or when the reasons change.
 - In `DEBUG_MODE`, every line describing a write starts with `[DEBUG_MODE]` and the summaries say `nothing written`.
