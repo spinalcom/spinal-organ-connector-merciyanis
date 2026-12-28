@@ -50,6 +50,11 @@ UPDATE_TICKETS_IN_MERCIYANIS=1
 # 1 (default): MerciYanis tickets missing from the hub are imported whatever their status.
 # 0: the ones already COMPLETED in MerciYanis are not imported (no new ticket straight in Clôturée).
 IMPORT_COMPLETED_TICKETS=1
+
+# Empty (default): the import limit is the previous lastSync (see "Status sync rules").
+# Set: MerciYanis tickets created before this date are never imported, at start-up or by webhook.
+#      Always give a time (local time): a date alone is read as UTC. An invalid date blocks every import.
+MERCIYANIS_START_DATE=2027-01-05T00:00
 ```
 
 Put comments on their own line. The .env reader (dotenv) cuts an unquoted value at the first `#`: `FLAG=0   # comment` reads as `0`, and `PASSWORD=ab#cd` reads as `ab`. Put values that contain `#` in quotes (`PASSWORD="ab#cd"`).
@@ -58,6 +63,8 @@ Status sync rules:
 
 - Statuses only ever move **forward**, in both directions: MerciYanis → hub when MerciYanis is ahead, hub → MerciYanis when the hub is ahead. A reopening in MerciYanis is therefore not applied to the hub.
 - At start-up, MerciYanis tickets missing from the hub are imported only if they were created after the previous `lastSync` of the organ, minus 1 hour. Older ones are history and are skipped (the log gives their count). On the very first start (`lastSync = 0`), the whole MerciYanis history is imported, completed tickets included unless `IMPORT_COMPLETED_TICKETS=0`.
+- With `MERCIYANIS_START_DATE`, that date replaces `lastSync` as the import limit. A ticket whose import failed (no hub room, error) is therefore retried at each start-up. Conversely, a ticket deleted by hand from the hub but still in MerciYanis comes back at the next start-up. Tickets already linked keep syncing whatever their date.
+- Set it before the first real start of a new building. The hub creation date of an imported ticket is the import date, not the MerciYanis one, so the start dates of the SPIE and Challancin connectors do not filter old MerciYanis tickets.
 - `DEBUG_MODE` never writes `lastSync`, so every dry-run start behaves like the very first start.
 - After start-up, new MerciYanis tickets are imported only through the `CREATE_TICKET` webhook. The periodic sync only updates tickets that are already linked.
 

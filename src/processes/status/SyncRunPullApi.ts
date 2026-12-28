@@ -38,11 +38,13 @@ import { bus, WebhookEvent } from '../../utils/bus';
 
 import { ClientApi } from '../../services/client/ClientAuth';
 
-import { spinalServiceTicket, getTicketInfo, updateTicketAttributes } from 'spinal-service-ticket';
+import { spinalServiceTicket, updateTicketAttributes } from 'spinal-service-ticket';
 import { ITicket } from '../../interfaces/api/ITicket';
 import { TicketWebhookPayload } from '../../interfaces/api/IWebhook';
 import { envFlag } from '../../utils/envFlag';
+import { envDate } from '../../utils/envDate';
 import { Counts } from '../../utils/counts';
+import { readTicketInfo } from '../../utils/readTicketInfo';
 
 const COMPTAGE_PASSAGE_TITLE = 'Comptage de passage';
 
@@ -56,8 +58,8 @@ const MY_STATUSES = ['NEW', 'PENDING', 'IN_PROGRESS', 'COMPLETED'];
 const TITLES_BLOCKED_FOR_MISSION = ['Propreté', 'Consommables', COMPTAGE_PASSAGE_TITLE];
 
 /**
- * At start-up, MerciYanis tickets missing from the hub are imported only if they were created
- * after the previous lastSync minus this margin (the margin covers the end of the previous run).
+ * Without MERCIYANIS_START_DATE, MerciYanis tickets missing from the hub at start-up are imported only if they
+ * were created after the previous lastSync minus this margin (the margin covers the end of the previous run).
  */
 const IMPORT_CUTOFF_MARGIN_MS = 60 * 60 * 1000;
 
@@ -119,10 +121,17 @@ export class SyncRunPullApi {
   // their status. 0 = the ones already COMPLETED in MerciYanis are not imported (no new ticket in Clôturée).
   private importCompleted = envFlag('IMPORT_COMPLETED_TICKETS', true);
 
+  // MERCIYANIS_START_DATE (default: none): MerciYanis tickets created before this date are never imported.
+  // It replaces lastSync as the import limit, so a ticket whose import failed is retried at each start-up.
+  // NaN when the value is invalid: nothing is imported.
+  private startDate = envDate('MERCIYANIS_START_DATE');
+
   /** Per-title counts of the previous fetch, to log them only when they change. */
   private lastFetchCounts?: string;
   /** Tickets syncPush could not send at the previous run, to log them only when they change. */
   private lastPushProblems = '|';
+  /** Hub tickets without 'default' attributes at the previous run, to log them only when the count changes. */
+  private lastWithoutAttributes = 0;
 
   constructor(graph: SpinalGraph<any>, config: OrganConfigModel) {
     this.graph = graph;
@@ -350,7 +359,7 @@ export class SyncRunPullApi {
       }
 
       for (const ticketNode of ticketNodes) {
-        const info = await getTicketInfo(ticketNode, ['MYId']);
+        const { info } = await readTicketInfo(ticketNode, ['MYId']);
         if (info.MYId === myId) {
           return ticketNode;
         }
@@ -373,6 +382,14 @@ export class SyncRunPullApi {
       if (!this.importCompleted && ticketMerciYanis.status === 'COMPLETED') {
         console.log(`CREATE_TICKET ${label}: already completed, not imported (IMPORT_COMPLETED_TICKETS=0)`);
         return;
+      }
+
+      if (this.startDate !== undefined) {
+        const { cutoff, reason } = this.getImportCutoff();
+        if (this.isBefore(ticketMerciYanis._createdAt, cutoff)) {
+          console.log(`CREATE_TICKET ${label}: ignored, ${reason}`);
+          return;
+        }
       }
 
       // Fast-path guard: skip if this ticket is being pushed by syncPush right now (sub-second window).
@@ -465,9 +482,9 @@ export class SyncRunPullApi {
       const allTicketNodes = await this.ticketProcessNodeProprete.findInContextByType(this.ticketContextNode, 'SpinalSystemServiceTicketTypeTicket');
       // Ticket data now lives in attributes (category 'default'), not node.info, so we read each node's attributes to match by MYId.
       let matchingNode: SpinalNode<any> | undefined;
-      let matchingInfo: Record<string, string> | undefined;
+      let matchingInfo: Record<string, string | undefined> | undefined;
       for (const ticketNode of allTicketNodes) {
-        const info = await getTicketInfo(ticketNode, ['MYId', 'stepId']);
+        const { info } = await readTicketInfo(ticketNode, ['MYId', 'stepId']);
         if (info.MYId === payload._ticket) {
           matchingNode = ticketNode;
           matchingInfo = info;
@@ -535,6 +552,25 @@ export class SyncRunPullApi {
     }
   };
 
+  /** Creation date (ms) under which a MerciYanis ticket missing from the hub is not imported at start-up, and its origin for the logs. */
+  private getImportCutoff(): { cutoff: number, reason: string } {
+    if (this.startDate !== undefined) {
+      return Number.isNaN(this.startDate)
+        ? { cutoff: Infinity, reason: 'blocked: MERCIYANIS_START_DATE is invalid' }
+        : { cutoff: this.startDate, reason: `created before ${new Date(this.startDate).toISOString()} (MERCIYANIS_START_DATE)` };
+    }
+    const lastSync = this.config.lastSync.get();
+    // lastSync = 0 on the very first start: everything is imported.
+    if (!(lastSync > 0)) return { cutoff: 0, reason: '' };
+    const cutoff = lastSync - IMPORT_CUTOFF_MARGIN_MS;
+    return { cutoff, reason: `created before ${new Date(cutoff).toISOString()} (last sync - 1h)` };
+  }
+
+  /** True when the ticket was created before `cutoff`. An unreadable creation date only counts when nothing may be imported. */
+  private isBefore(createdAt: Date | string, cutoff: number): boolean {
+    return cutoff === Infinity || new Date(createdAt).getTime() < cutoff;
+  }
+
   /** True for MerciYanis tickets that must be skipped ("Comptage de passage" while IGNORE_COMPTAGE_PASSAGE=1). */
   private isIgnoredTitle(title: string): boolean {
     return this.ignoreComptagePassage && title.trim() === COMPTAGE_PASSAGE_TITLE;
@@ -593,7 +629,7 @@ export class SyncRunPullApi {
    */
   private async updateMerciYanisTicketToCorrectStep(clientTicket: ITicket, matchingNode: SpinalNode<any>): Promise<boolean> {
     if (!this.updateInMerciYanis) return false;
-    const ticketInfo = await getTicketInfo(matchingNode, ['stepId']);
+    const { info: ticketInfo } = await readTicketInfo(matchingNode, ['stepId']);
     const stepId = ticketInfo.stepId;
 
     const currentStep = this.getStepsFromTicketName(clientTicket.title.trim()).find((step) => {
@@ -642,7 +678,7 @@ export class SyncRunPullApi {
    */
   private async updateSpinalTicketToCorrectStep(clientTicket: ITicket, matchingNode: SpinalNode<any>): Promise<boolean> {
     SpinalGraphService._addNode(matchingNode); // without this the spinalServiceTicket.moveTicket will not do anything ( matchingNode undefined )
-    const info = await getTicketInfo(matchingNode, ['stepId']);
+    const { info } = await readTicketInfo(matchingNode, ['stepId']);
     const stepId = info.stepId;
 
     const steps = this.ticketPropreteStepNodes;
@@ -716,7 +752,7 @@ export class SyncRunPullApi {
 
     for (const ticket of propreteTickets) {
       // Ticket data now lives in attributes (category 'default'), not node.info.
-      const ticketAttrs = await getTicketInfo(ticket, ['MYId', 'stepId', 'declarer_id', 'description']);
+      const { info: ticketAttrs } = await readTicketInfo(ticket, ['MYId', 'stepId', 'declarer_id', 'description']);
       const MYId = ticketAttrs.MYId;
       if (MYId) { stats.linked++; continue; } // ticket is already in MY
 
@@ -858,10 +894,9 @@ export class SyncRunPullApi {
    * @param tickets Array of tickets fetched from API
    */
   private async syncFromFetch(tickets: ITicket[], updateOnly = false) {
-    // lastSync = 0 on the very first start: everything is imported.
-    const lastSync = this.config.lastSync.get();
-    const importCutoff = lastSync > 0 ? lastSync - IMPORT_CUTOFF_MARGIN_MS : 0;
-    const stats = { linked: 0, hubMoved: 0, myUpdated: 0, notInHub: 0, beforeCutoff: 0, completed: 0, failed: 0 };
+    const { cutoff: importCutoff, reason: cutoffReason } = this.getImportCutoff();
+    const stats = { linked: 0, hubMoved: 0, myUpdated: 0, notInHub: 0, completed: 0, failed: 0 };
+    const beforeCutoff = new Counts(); // by MerciYanis status
     const imported = new Counts(); // by MerciYanis status
     const noRoom = new Counts(); // by MerciYanis location
 
@@ -885,17 +920,19 @@ export class SyncRunPullApi {
     //    (another provider, e.g. Challancin, updates them through the hub; UPDATE_TICKETS_IN_MERCIYANIS)
     //  - 'gmao' tickets (plomberie/électricité) are handled by the GMAO via Spinal -> Spinal is the source of truth (sync Spinal -> MY)
     const syncedTicketNodes: { node: SpinalNode<any>, MYId: string, category: 'proprete' | 'gmao' }[] = [];
-    for (const node of propreteTickets) {
-      const info = await getTicketInfo(node, ['MYId']);
+    const withoutAttributes: SpinalNode<any>[] = [];
+    const propreteSet = new Set(propreteTickets);
+    for (const node of [...propreteTickets, ...plomberieTickets, ...electriciteTickets]) {
+      const { info, hasAttributes } = await readTicketInfo(node, ['MYId']);
+      if (!hasAttributes) withoutAttributes.push(node);
       if (info.MYId != undefined) {
-        syncedTicketNodes.push({ node, MYId: info.MYId, category: 'proprete' });
+        syncedTicketNodes.push({ node, MYId: info.MYId, category: propreteSet.has(node) ? 'proprete' : 'gmao' });
       }
     }
-    for (const node of [...plomberieTickets, ...electriciteTickets]) {
-      const info = await getTicketInfo(node, ['MYId']);
-      if (info.MYId != undefined) {
-        syncedTicketNodes.push({ node, MYId: info.MYId, category: 'gmao' });
-      }
+    if (withoutAttributes.length !== this.lastWithoutAttributes) {
+      this.lastWithoutAttributes = withoutAttributes.length;
+      console.warn(`${withoutAttributes.length} hub ticket(s) without 'default' attributes, read from node.info instead`);
+      for (const node of withoutAttributes.slice(0, 5)) console.warn(`  - "${node.getName().get()}" (${node._server_id})`);
     }
 
     for (const clientTicket of tickets) {
@@ -916,10 +953,9 @@ export class SyncRunPullApi {
         continue;
       }
 
-      // Do not import the history: only tickets created since the previous run (see IMPORT_CUTOFF_MARGIN_MS).
-      const createdAt = new Date(clientTicket._createdAt).getTime();
-      if (!Number.isNaN(createdAt) && createdAt < importCutoff) {
-        stats.beforeCutoff++;
+      // Do not import the history: only tickets created since MERCIYANIS_START_DATE, else since the previous run.
+      if (this.isBefore(clientTicket._createdAt, importCutoff)) {
+        beforeCutoff.add(clientTicket.status);
         continue;
       }
 
@@ -1003,7 +1039,7 @@ export class SyncRunPullApi {
     console.log(`  - ${this.debugMode ? 'to import' : 'imported'}: ${imported.total}${imported.total ? ` (${imported.format(MY_STATUSES)})` : ''}`);
     const skipped: string[] = [];
     skipped.push(importCutoff > 0
-      ? `${stats.beforeCutoff} created before ${new Date(importCutoff).toISOString()} (last sync - 1h)`
+      ? `${beforeCutoff.total} ${cutoffReason}${beforeCutoff.total ? ` (${beforeCutoff.format(MY_STATUSES)})` : ''}`
       : `none skipped by date: lastSync = 0 (first start${this.debugMode ? ', or only DEBUG_MODE runs so far' : ''}), so the whole MerciYanis history is imported`);
     if (stats.completed) skipped.push(`${stats.completed} already COMPLETED (IMPORT_COMPLETED_TICKETS=0)`);
     if (noRoom.total) skipped.push(`${noRoom.total} without a hub room (${noRoom.format([], 10)})`);
@@ -1025,7 +1061,13 @@ export class SyncRunPullApi {
       `IMPORT_COMPLETED_TICKETS=${this.importCompleted ? 1 : 0}`
     );
     const lastSync = this.config.lastSync.get();
-    console.log(`lastSync: ${lastSync > 0 ? new Date(lastSync).toISOString() : '0 (never synced: every MerciYanis ticket missing from the hub will be imported)'}`);
+    if (this.startDate === undefined) {
+      console.log(`lastSync: ${lastSync > 0 ? new Date(lastSync).toISOString() : '0 (never synced: every MerciYanis ticket missing from the hub will be imported)'}`);
+    } else {
+      console.log(`lastSync: ${lastSync > 0 ? new Date(lastSync).toISOString() : '0'} (not used for the import: MERCIYANIS_START_DATE is set)`);
+      if (Number.isNaN(this.startDate)) console.error('MERCIYANIS_START_DATE is invalid: no MerciYanis ticket will be imported');
+      else console.log(`MERCIYANIS_START_DATE: only MerciYanis tickets created from ${new Date(this.startDate).toISOString()} are imported`);
+    }
     if (process.env.SYNC_HUB_TO_MERCIYANIS !== undefined) {
       console.warn('SYNC_HUB_TO_MERCIYANIS is no longer used: set CREATE_TICKETS_IN_MERCIYANIS and UPDATE_TICKETS_IN_MERCIYANIS instead.');
     }
